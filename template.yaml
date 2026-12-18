@@ -1,0 +1,1135 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  BloodBridge - AWS-Based Blood Donor Management System.
+  Free-Tier optimized serverless stack: Cognito, API Gateway HTTP API,
+  AWS Lambda (Node.js 20.x), DynamoDB (4 tables), Amazon SNS, Amazon S3, CloudWatch.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  AllowedOrigin:
+    Type: String
+    Default: "http://localhost:5173"
+    Description: "Explicit comma-separated frontend origins for CORS (set to your HTTPS Amplify/custom domain in production, never '*')"
+  DynamoDBBillingMode:
+    Type: String
+    Default: PAY_PER_REQUEST
+    AllowedValues: [PAY_PER_REQUEST, PROVISIONED]
+    Description: "PAY_PER_REQUEST auto-scales without capacity throttling in production; PROVISIONED can be selected for Free-Tier fixed caps in dev"
+  AlertNotificationEmail:
+    Type: String
+    Default: ""
+    Description: "Optional email address for blood emergency SNS topic subscription"
+  OpsAlertEmail:
+    Type: String
+    Default: ""
+    Description: "Optional operations/admin email address subscribed to CloudWatch alarm notifications"
+  FrontendBaseUrl:
+    Type: String
+    Default: "http://localhost:5173"
+    Description: "Deployed HTTPS frontend URL used when building public password reset links"
+  EmailProvider:
+    Type: String
+    Default: "resend"
+    AllowedValues: [resend, smtp]
+    Description: "Transactional email provider for password resets and account notifications"
+  EmailFrom:
+    Type: String
+    Default: ""
+    Description: "Verified sender header, e.g. BloodBridge <noreply@your-verified-domain>"
+  ResendApiKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: "Verified Resend API key (re_...) stored only in Lambda environment variables"
+  ResetTokenTtlMinutes:
+    Type: Number
+    Default: 15
+    Description: "Expiration window in minutes for single-use password reset links"
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertNotificationEmail, ""]]
+  HasOpsAlertEmail: !Not [!Equals [!Ref OpsAlertEmail, ""]]
+  IsProvisioned: !Equals [!Ref DynamoDBBillingMode, "PROVISIONED"]
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 15
+    MemorySize: 256
+    Tracing: PassThrough
+    Environment:
+      Variables:
+        LOCAL_MODE: "false"
+        ENVIRONMENT: !Ref EnvironmentName
+        USERS_TABLE: !Ref UsersTable
+        DONORS_TABLE: !Ref DonorsTable
+        BLOOD_BANKS_TABLE: !Ref BloodBanksTable
+        REQUESTS_TABLE: !Ref BloodRequestsTable
+        NOTIFICATIONS_TABLE: !Ref NotificationsTable
+        REPORTS_TABLE: !Ref ReportsTable
+        PASSWORD_RESETS_TABLE: !Ref PasswordResetsTable
+        EMAIL_VERIFICATIONS_TABLE: !Ref EmailVerificationsTable
+        DISABLE_LOCAL_MAIL_FALLBACK: "true"
+        EMAIL_PROVIDER: !Ref EmailProvider
+        EMAIL_FROM: !Ref EmailFrom
+        RESEND_API_KEY: !Ref ResendApiKey
+        RESET_TOKEN_TTL_MINUTES: !Ref ResetTokenTtlMinutes
+        VERIFY_TOKEN_TTL_MINUTES: "1440"
+        SNS_TOPIC_ARN: !Ref BloodAlertTopic
+        DOCUMENTS_BUCKET: !Ref DonorDocumentsBucket
+        USER_POOL_ID: !Ref BloodBridgeUserPool
+        ALLOWED_ORIGIN: !Ref AllowedOrigin
+        FRONTEND_BASE_URL: !Ref FrontendBaseUrl
+
+Resources:
+  # ============================================================================
+  # 1. AMAZON COGNITO (Authentication & Role-Based Groups)
+  # Free Tier: 50,000 MAUs per month (Always Free for Cognito Essentials/Lite)
+  # ============================================================================
+  BloodBridgeUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "BloodBridge-UserPool-${EnvironmentName}"
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      Schema:
+        - Name: email
+          Required: true
+          Mutable: true
+        - Name: name
+          Required: true
+          Mutable: true
+        - Name: role
+          AttributeDataType: String
+          Mutable: true
+
+  BloodBridgeUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "BloodBridge-WebClient-${EnvironmentName}"
+      UserPoolId: !Ref BloodBridgeUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+
+  DonorUserGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Donors
+      Description: Registered blood donors
+      UserPoolId: !Ref BloodBridgeUserPool
+
+  RecipientUserGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Recipients
+      Description: Blood recipients / hospital coordinators
+      UserPoolId: !Ref BloodBridgeUserPool
+
+  AdminUserGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Admins
+      Description: Platform administrators with moderation privileges
+      UserPoolId: !Ref BloodBridgeUserPool
+
+  BloodBankUserGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: BloodBanks
+      Description: Verified blood banks and blood centres
+      UserPoolId: !Ref BloodBridgeUserPool
+
+  # ============================================================================
+  # 2. AMAZON DYNAMODB (Core Tables + Moderation Reports + Password Resets)
+  # Defaults to PAY_PER_REQUEST for production scaling; switch to PROVISIONED
+  # via DynamoDBBillingMode parameter for fixed Free-Tier caps in dev.
+  # ============================================================================
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "BloodBridge-Users-${EnvironmentName}"
+      BillingMode: !Ref DynamoDBBillingMode
+      ProvisionedThroughput: !If
+        - IsProvisioned
+        - ReadCapacityUnits: 5
+          WriteCapacityUnits: 5
+        - !Ref "AWS::NoValue"
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: email
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: EmailIndex
+          KeySchema:
+            - AttributeName: email
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+          ProvisionedThroughput: !If
+            - IsProvisioned
+            - ReadCapacityUnits: 2
+              WriteCapacityUnits: 2
+            - !Ref "AWS::NoValue"
+      SSESpecification:
+        SSEEnabled: true
+
+  DonorsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "BloodBridge-Donors-${EnvironmentName}"
+      BillingMode: !Ref DynamoDBBillingMode
+      ProvisionedThroughput: !If
+        - IsProvisioned
+        - ReadCapacityUnits: 5
+          WriteCapacityUnits: 5
+        - !Ref "AWS::NoValue"
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: donorId
+          AttributeType: S
+        - AttributeName: bloodGroup
+          AttributeType: S
+        - AttributeName: city
+          AttributeType: S
+        - AttributeName: pinCode
+          AttributeType: S
+      KeySchema:
+        - AttributeName: donorId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: BloodGroupCityIndex
+          KeySchema:
+            - AttributeName: bloodGroup
+              KeyType: HASH
+            - AttributeName: city
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+          ProvisionedThroughput: !If
+            - IsProvisioned
+            - ReadCapacityUnits: 3
+              WriteCapacityUnits: 2
+            - !Ref "AWS::NoValue"
+        - IndexName: PinCodeIndex
+          KeySchema:
+            - AttributeName: pinCode
+              KeyType: HASH
+            - AttributeName: bloodGroup
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+          ProvisionedThroughput: !If
+            - IsProvisioned
+            - ReadCapacityUnits: 2
+              WriteCapacityUnits: 2
+            - !Ref "AWS::NoValue"
+      SSESpecification:
+        SSEEnabled: true
+
+  BloodRequestsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "BloodBridge-BloodRequests-${EnvironmentName}"
+      BillingMode: !Ref DynamoDBBillingMode
+      ProvisionedThroughput: !If
+        - IsProvisioned
+        - ReadCapacityUnits: 5
+          WriteCapacityUnits: 5
+        - !Ref "AWS::NoValue"
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: requestId
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+        - AttributeName: bloodGroup
+          AttributeType: S
+        - AttributeName: city
+          AttributeType: S
+      KeySchema:
+        - AttributeName: requestId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: StatusCreatedIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+          ProvisionedThroughput: !If
+            - IsProvisioned
+            - ReadCapacityUnits: 2
+              WriteCapacityUnits: 2
+            - !Ref "AWS::NoValue"
+        - IndexName: BloodGroupCityReqIndex
+          KeySchema:
+            - AttributeName: bloodGroup
+              KeyType: HASH
+            - AttributeName: city
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+          ProvisionedThroughput: !If
+            - IsProvisioned
+            - ReadCapacityUnits: 2
+              WriteCapacityUnits: 2
+            - !Ref "AWS::NoValue"
+      SSESpecification:
+        SSEEnabled: true
+
+  NotificationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "BloodBridge-Notifications-${EnvironmentName}"
+      BillingMode: !Ref DynamoDBBillingMode
+      ProvisionedThroughput: !If
+        - IsProvisioned
+        - ReadCapacityUnits: 3
+          WriteCapacityUnits: 3
+        - !Ref "AWS::NoValue"
+      AttributeDefinitions:
+        - AttributeName: notificationId
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+        - AttributeName: requestId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: notificationId
+          KeyType: HASH
+        - AttributeName: createdAt
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: RequestNotificationsIndex
+          KeySchema:
+            - AttributeName: requestId
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+          ProvisionedThroughput: !If
+            - IsProvisioned
+            - ReadCapacityUnits: 2
+              WriteCapacityUnits: 2
+            - !Ref "AWS::NoValue"
+      SSESpecification:
+        SSEEnabled: true
+
+  ReportsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "BloodBridge-Reports-${EnvironmentName}"
+      BillingMode: !Ref DynamoDBBillingMode
+      ProvisionedThroughput: !If
+        - IsProvisioned
+        - ReadCapacityUnits: 2
+          WriteCapacityUnits: 2
+        - !Ref "AWS::NoValue"
+      AttributeDefinitions:
+        - AttributeName: reportId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: reportId
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+
+  BloodBanksTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "BloodBridge-BloodBanks-${EnvironmentName}"
+      BillingMode: !Ref DynamoDBBillingMode
+      ProvisionedThroughput: !If
+        - IsProvisioned
+        - ReadCapacityUnits: 2
+          WriteCapacityUnits: 2
+        - !Ref "AWS::NoValue"
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: bloodBankId
+          AttributeType: S
+        - AttributeName: city
+          AttributeType: S
+        - AttributeName: verificationStatus
+          AttributeType: S
+      KeySchema:
+        - AttributeName: bloodBankId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: VerificationCityIndex
+          KeySchema:
+            - AttributeName: verificationStatus
+              KeyType: HASH
+            - AttributeName: city
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+          ProvisionedThroughput: !If
+            - IsProvisioned
+            - ReadCapacityUnits: 1
+              WriteCapacityUnits: 1
+            - !Ref "AWS::NoValue"
+      SSESpecification:
+        SSEEnabled: true
+
+  PasswordResetsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "BloodBridge-PasswordResets-${EnvironmentName}"
+      BillingMode: !Ref DynamoDBBillingMode
+      ProvisionedThroughput: !If
+        - IsProvisioned
+        - ReadCapacityUnits: 1
+          WriteCapacityUnits: 1
+        - !Ref "AWS::NoValue"
+      AttributeDefinitions:
+        - AttributeName: tokenHash
+          AttributeType: S
+        - AttributeName: userId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: tokenHash
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: UserIdIndex
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+          ProvisionedThroughput: !If
+            - IsProvisioned
+            - ReadCapacityUnits: 1
+              WriteCapacityUnits: 1
+            - !Ref "AWS::NoValue"
+      TimeToLiveSpecification:
+        AttributeName: expiresAtEpoch
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  EmailVerificationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "BloodBridge-EmailVerifications-${EnvironmentName}"
+      BillingMode: !Ref DynamoDBBillingMode
+      ProvisionedThroughput: !If
+        - IsProvisioned
+        - ReadCapacityUnits: 1
+          WriteCapacityUnits: 1
+        - !Ref "AWS::NoValue"
+      AttributeDefinitions:
+        - AttributeName: tokenHash
+          AttributeType: S
+        - AttributeName: userId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: tokenHash
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: UserIdIndex
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+          ProvisionedThroughput: !If
+            - IsProvisioned
+            - ReadCapacityUnits: 1
+              WriteCapacityUnits: 1
+            - !Ref "AWS::NoValue"
+      TimeToLiveSpecification:
+        AttributeName: expiresAtEpoch
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  # ============================================================================
+  # 3. AMAZON SNS (Notifications Topic)
+  # Free Tier: 1,000 Email notifications/month; 1M SNS publishes/month.
+  # Note: SMS requires AWS SNS SMS Sandbox verification in dev accounts.
+  # ============================================================================
+  BloodAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "BloodBridge-EmergencyAlerts-${EnvironmentName}"
+      DisplayName: BloodBridge Alert
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref BloodAlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertNotificationEmail
+
+  # ============================================================================
+  # 4. AMAZON S3 (Private Donor Document Storage via Pre-Signed URLs)
+  # Free Tier: 5 GB Standard Storage, 20,000 GET, 2,000 PUT (12 months)
+  # ============================================================================
+  DonorDocumentsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "bloodbridge-donor-docs-${EnvironmentName}-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ["Content-Type"]
+            AllowedMethods: [PUT, GET]
+            AllowedOrigins: !Split [",", !Ref AllowedOrigin]
+            MaxAge: 3000
+
+  # ============================================================================
+  # 5. AMAZON API GATEWAY (HTTP API with Cognito Authorizer & Throttling)
+  # Free Tier: 1 Million HTTP API calls/month for 12 months
+  # ============================================================================
+  BloodBridgeHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref EnvironmentName
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+      RouteSettings:
+        "POST /auth/forgot-password":
+          ThrottlingBurstLimit: 5
+          ThrottlingRateLimit: 2
+        "GET /auth/reset-password/validate":
+          ThrottlingBurstLimit: 15
+          ThrottlingRateLimit: 10
+        "POST /auth/reset-password":
+          ThrottlingBurstLimit: 10
+          ThrottlingRateLimit: 5
+        "GET /donors/search":
+          ThrottlingBurstLimit: 30
+          ThrottlingRateLimit: 15
+        "GET /blood-banks/search":
+          ThrottlingBurstLimit: 30
+          ThrottlingRateLimit: 15
+      CorsConfiguration:
+        AllowOrigins: !Split [",", !Ref AllowedOrigin]
+        AllowHeaders:
+          - Authorization
+          - Content-Type
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - OPTIONS
+      Auth:
+        Authorizers:
+          CognitoAuthorizer:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${BloodBridgeUserPool}"
+              audience:
+                - !Ref BloodBridgeUserPoolClient
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiGatewayLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","requestTime":"$context.requestTime","httpMethod":"$context.httpMethod","routeKey":"$context.routeKey","status":"$context.status","responseLength":"$context.responseLength"}'
+
+  ApiGatewayLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/apigateway/BloodBridge-${EnvironmentName}"
+      RetentionInDays: 14
+
+  # ============================================================================
+  # 6. AWS LAMBDA FUNCTIONS (Least-Privilege IAM Policies)
+  # Free Tier: 1M requests + 400,000 GB-seconds compute/month (Always Free)
+  # ============================================================================
+  HealthFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend
+      Handler: src/handlers/health.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+      Events:
+        HealthCheck:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /health
+            Method: GET
+
+  AuthFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend
+      Handler: src/handlers/auth.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DonorsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BloodBanksTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref PasswordResetsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref EmailVerificationsTable
+      Events:
+        GetAuthMe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /auth/me
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ForgotPassword:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /auth/forgot-password
+            Method: POST
+        ValidateResetToken:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /auth/reset-password/validate
+            Method: GET
+        ResetPassword:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /auth/reset-password
+            Method: POST
+        VerifyEmailGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /auth/verify-email
+            Method: GET
+        VerifyEmailPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /auth/verify-email
+            Method: POST
+        ResendVerification:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /auth/resend-verification
+            Method: POST
+
+  DonorsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend
+      Handler: src/handlers/donors.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DonorsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref NotificationsTable
+        - S3CrudPolicy:
+            BucketName: !Ref DonorDocumentsBucket
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt BloodAlertTopic.TopicName
+      Events:
+        SearchDonors:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /donors/search
+            Method: GET
+        GetMyDonorProfile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /donors/me
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        UpsertMyDonorProfile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /donors/me
+            Method: PUT
+            Auth:
+              Authorizer: CognitoAuthorizer
+        CreateDocUploadUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /donors/me/document-url
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+        RequestDonorContact:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /donors/{donorId}/contact-request
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+  RequestsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend
+      Handler: src/handlers/requests.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref DonorsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref BloodBanksTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BloodRequestsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref NotificationsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt BloodAlertTopic.TopicName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: "*"
+              Condition:
+                StringEquals:
+                  aws:RequestedRegion: !Ref AWS::Region
+      Events:
+        CreateRequest:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /requests
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ListRequests:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /requests
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        UpdateRequestStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /requests/{requestId}/status
+            Method: PATCH
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+  ReportsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend
+      Handler: src/handlers/reports.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ReportsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DonorsTable
+      Events:
+        SubmitReport:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /reports
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+  BloodBanksFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend
+      Handler: src/handlers/bloodBanks.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BloodBanksTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BloodRequestsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref NotificationsTable
+      Events:
+        SearchBloodBanks:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /blood-banks/search
+            Method: GET
+        GetMyBloodBank:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /blood-banks/me
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        UpdateMyBloodBank:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /blood-banks/me
+            Method: PUT
+            Auth:
+              Authorizer: CognitoAuthorizer
+        UpdateMyBloodBankInventory:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /blood-banks/me/inventory
+            Method: PUT
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ListBloodBankRequests:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /blood-banks/me/requests
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        UpdateBloodBankRequestStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /blood-banks/me/requests/{requestId}/status
+            Method: PATCH
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+  AdminFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend
+      Handler: src/handlers/admin.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DonorsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BloodBanksTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BloodRequestsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref NotificationsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ReportsTable
+      Events:
+        AdminOverview:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /admin/overview
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        AdminUsers:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /admin/users
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        AdminUpdateUserStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /admin/users/{userId}/status
+            Method: PATCH
+            Auth:
+              Authorizer: CognitoAuthorizer
+        AdminDonors:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /admin/donors
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        AdminToggleAvailability:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /admin/donors/{donorId}/availability
+            Method: PATCH
+            Auth:
+              Authorizer: CognitoAuthorizer
+        AdminBloodBanks:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /admin/blood-banks
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        AdminVerifyBloodBank:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /admin/blood-banks/{bloodBankId}/verification
+            Method: PATCH
+            Auth:
+              Authorizer: CognitoAuthorizer
+        AdminRequests:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /admin/requests
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        AdminReports:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /admin/reports
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuthorizer
+        AdminReviewReport:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BloodBridgeHttpApi
+            Path: /admin/reports/{reportId}
+            Method: PATCH
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+  # ============================================================================
+  # 7. AMAZON CLOUDWATCH ALARMS & OPERATIONAL SNS NOTIFICATIONS
+  # ============================================================================
+  OpsAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "BloodBridge-OpsAlarms-${EnvironmentName}"
+      DisplayName: BloodBridge Ops Alarms
+
+  OpsAlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasOpsAlertEmail
+    Properties:
+      TopicArn: !Ref OpsAlertTopic
+      Protocol: email
+      Endpoint: !Ref OpsAlertEmail
+
+  HealthLambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "BloodBridge-HealthLambdaErrors-${EnvironmentName}"
+      AlarmDescription: "Alert when Health/DB connectivity check Lambda encounters errors"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref HealthFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 2
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlertTopic
+      OKActions:
+        - !Ref OpsAlertTopic
+
+  AuthLambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "BloodBridge-AuthLambdaErrors-${EnvironmentName}"
+      AlarmDescription: "Alert when Auth Lambda encounters errors"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref AuthFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlertTopic
+      OKActions:
+        - !Ref OpsAlertTopic
+
+  DonorsLambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "BloodBridge-DonorsLambdaErrors-${EnvironmentName}"
+      AlarmDescription: "Alert when Donors Lambda encounters errors"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref DonorsFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlertTopic
+      OKActions:
+        - !Ref OpsAlertTopic
+
+  BloodBanksLambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "BloodBridge-BloodBanksLambdaErrors-${EnvironmentName}"
+      AlarmDescription: "Alert when BloodBanks Lambda encounters errors"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref BloodBanksFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlertTopic
+      OKActions:
+        - !Ref OpsAlertTopic
+
+  RequestsLambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "BloodBridge-RequestsLambdaErrors-${EnvironmentName}"
+      AlarmDescription: "Alert when BloodRequests Lambda encounters errors"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref RequestsFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlertTopic
+      OKActions:
+        - !Ref OpsAlertTopic
+
+  AdminLambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "BloodBridge-AdminLambdaErrors-${EnvironmentName}"
+      AlarmDescription: "Alert when Admin Lambda encounters errors"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref AdminFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlertTopic
+      OKActions:
+        - !Ref OpsAlertTopic
+
+  ApiGateway5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "BloodBridge-ApiGateway5xx-${EnvironmentName}"
+      AlarmDescription: "Alert when HTTP API returns 5xx server errors"
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref BloodBridgeHttpApi
+        - Name: Stage
+          Value: !Ref EnvironmentName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlertTopic
+      OKActions:
+        - !Ref OpsAlertTopic
+
+Outputs:
+  ApiEndpoint:
+    Description: "Amazon API Gateway HTTP API Base URL"
+    Value: !Sub "https://${BloodBridgeHttpApi}.execute-api.${AWS::Region}.amazonaws.com/${EnvironmentName}"
+  CognitoUserPoolId:
+    Description: "Amazon Cognito User Pool ID"
+    Value: !Ref BloodBridgeUserPool
+  CognitoUserPoolClientId:
+    Description: "Amazon Cognito App Client ID"
+    Value: !Ref BloodBridgeUserPoolClient
+  SnsTopicArn:
+    Description: "Amazon SNS Emergency Alert Topic ARN"
+    Value: !Ref BloodAlertTopic
+  OpsAlertTopicArn:
+    Description: "Amazon SNS Operations & CloudWatch Alarm Topic ARN"
+    Value: !Ref OpsAlertTopic
+  DocumentsBucketName:
+    Description: "Amazon S3 Private Donor Documents Bucket"
+    Value: !Ref DonorDocumentsBucket
